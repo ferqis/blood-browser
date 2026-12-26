@@ -1,53 +1,141 @@
-name: Portable
+name: Temporary macOS verification for PR 125 and PR 138
+
 on:
   workflow_dispatch:
-  push:
-    tags: ['portable-*']
 
 permissions:
   contents: read
 
 jobs:
-  native:
+  verify:
+    name: "macOS 15 PR #${{ matrix.pr }}"
+    runs-on: macos-15
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        host: [macos-15, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.host }}
-    timeout-minutes: 45
+        include:
+          - pr: 125
+            sha: 6167451d03514f053e030a78de25498a356fc4b5
+          - pr: 138
+            sha: c47af3793f6468f0b58322412f955eea1da3dc46
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 1
           persist-credentials: false
-      - name: Pinned release build and native tests
+
+      - name: Verify checked-out synthetic merge
+        timeout-minutes: 10
         shell: bash
-        timeout-minutes: 40
         run: |
-          set -eo pipefail
-          {
-            echo "Commit: $GITHUB_SHA"
-            uname -sm
-            case "$(uname -m)" in arm64|aarch64) ;; *) exit 1 ;; esac
-            if [[ "$RUNNER_OS" == Linux ]]; then
-              sudo apt-get update -qq
-              sudo apt-get install -y clang lld fonts-liberation
-            fi
-            export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
-            time ./install.sh build
-            rc=0
-            blood-browser doctor || rc=1
-            blood-browser text -j 2 "data:text/html,first" "data:text/html,second" || rc=1
-            time blood check || rc=1
-            time blood test --all-reaching || rc=1
-            time node tests/smoke/smoke.mjs "$HOME/.local/bin/blood-browser" --js || rc=1
-            time python3 tests/webdriver/native.py "$HOME/.local/bin/blood-browser" || rc=1
-            time node packaging/font-smoke.mjs "$HOME/.local/bin/blood-browser" || rc=1
-            echo "Final status: $rc"
-            exit "$rc"
-          } 2>&1 | tee "$RUNNER_TEMP/${{ matrix.host }}.log"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: log-${{ matrix.host }}
-          path: ${{ runner.temp }}/${{ matrix.host }}.log
-          retention-days: 7
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git status --porcelain
+
+      - name: Build pinned browser
+        timeout-minutes: 50
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          time ./install.sh build --prefix "$RUNNER_TEMP/stage"
+          echo "PROGRAM=$RUNNER_TEMP/stage/bin/blood-browser" >> "$GITHUB_ENV"
+
+      - name: Verify native program
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$PROGRAM"
+          "$PROGRAM" version
+          codesign --force --sign - --identifier dev.context.blood-browser "$PROGRAM"
+          codesign --verify --strict --verbose=2 "$PROGRAM"
+
+      - name: PR 138 local overlapping CDP regression
+        timeout-minutes: 10
+        if: matrix.pr == 138
+        shell: bash
+        run: |
+          set -euo pipefail
+          pushd tests/cdp >/dev/null
+          npm ci --ignore-scripts --no-audit --no-fund
+          popd >/dev/null
+          cat > "$RUNNER_TEMP/cdp-138.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { spawn } from 'node:child_process';
+          import http from 'node:http';
+          import { createRequire } from 'node:module';
+          const require = createRequire(import.meta.url);
+          const { WebSocket } = require(process.cwd() + '/tests/cdp/node_modules/ws');
+          const exe = process.env.PROGRAM;
+          const cache = process.env.BROWSER_CACHE;
+          const timeout = (p, ms, label) => { let id; return Promise.race([p, new Promise((_, reject) => { id = setTimeout(() => reject(new Error(label + ' timed out')), ms); })]).finally(() => clearTimeout(id)); };
+          const child = spawn(exe, ['serve', '--cdp'], { stdio: ['ignore', 'ignore', 'pipe'], env: {...process.env, HOME: cache, XDG_CACHE_HOME: cache} });
+          let stderr = ''; child.stderr.on('data', b => { stderr += b; if (stderr.length > 65536) stderr = stderr.slice(-65536); });
+          const stop = async () => { if (child.exitCode !== null || child.signalCode !== null) return; const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited; };
+          const getVersion = () => new Promise((resolve, reject) => http.get('http://127.0.0.1:9222/json/version', r => { let b=''; r.on('data', x => b += x); r.on('end', () => { try { resolve(JSON.parse(b)); } catch (e) { reject(e); } }); }).on('error', reject));
+          try {
+            const version = await timeout((async () => { for (;;) { try { return await getVersion(); } catch { await new Promise(r => setTimeout(r, 50)); } } })(), 10000, 'CDP startup');
+            assert.match(version.webSocketDebuggerUrl, /^ws:\/\/127\.0\.0\.1:9222\//, 'loopback-only CDP endpoint');
+            const ws = new WebSocket(version.webSocketDebuggerUrl, { maxPayload: 1 << 28 });
+            await timeout(new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); }), 5000, 'WebSocket open');
+            let id = 0; const calls = new Map();
+            ws.on('message', b => { const m = JSON.parse(b); const c = calls.get(m.id); if (c) { calls.delete(m.id); m.error ? c.reject(new Error(m.error.message)) : c.resolve(m.result); } });
+            const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => { const n = ++id; calls.set(n, {resolve, reject}); ws.send(JSON.stringify({id:n, method, params, sessionId})); });
+            const {targetId} = await timeout(send('Target.createTarget', {url:'about:blank'}), 5000, 'target');
+            const {sessionId} = await timeout(send('Target.attachToTarget', {targetId, flatten:true}), 5000, 'attach');
+            const text = 'x'.repeat(256 * 1024), expression = JSON.stringify(text);
+            const [reply, command] = await timeout(Promise.all([send('Runtime.evaluate', {expression}, sessionId), send('Runtime.evaluate', {expression: expression + '.length'}, sessionId)]), 10000, 'overlap');
+            assert.equal(reply.result.value, text); assert.equal(command.result.value, text.length);
+            assert.equal((await timeout(send('Runtime.evaluate', {expression:'"ok"'}, sessionId), 5000, 'sequential control')).result.value, 'ok');
+            ws.terminate(); console.log('PR #138 overlap and sequential control passed');
+          } catch (e) { throw new Error(String(e) + '\nCDP stderr:\n' + stderr); } finally { await stop(); }
+          NODE
+          BROWSER_CACHE="$(mktemp -d "$RUNNER_TEMP/blood-cache.XXXXXX")"
+          export BROWSER_CACHE
+          node "$RUNNER_TEMP/cdp-138.mjs"
+      - name: PR 125 native fonts and cold-cache input regression
+        timeout-minutes: 10
+        if: matrix.pr == 125
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          pushd tests/cdp >/dev/null
+          npm ci --ignore-scripts --no-audit --no-fund
+          popd >/dev/null
+          cat > "$RUNNER_TEMP/cdp-125.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { spawn } from 'node:child_process';
+          import http from 'node:http';
+          import { createRequire } from 'node:module';
+          const require = createRequire(import.meta.url);
+          const { chromium } = require(process.cwd() + '/tests/cdp/node_modules/playwright-core');
+          const exe = process.env.PROGRAM, cache = process.env.BROWSER_CACHE;
+          const timeout = (p, ms, label) => { let id; return Promise.race([p, new Promise((_, reject) => { id = setTimeout(() => reject(new Error(label + ' timed out')), ms); })]).finally(() => clearTimeout(id)); };
+          const child = spawn(exe, ['serve', '--cdp'], { stdio: ['ignore','ignore','pipe'], env: {...process.env, HOME: cache, XDG_CACHE_HOME: cache} });
+          let stderr = ''; child.stderr.on('data', b => { stderr += b; if (stderr.length > 65536) stderr = stderr.slice(-65536); });
+          const stop = async () => { if (child.exitCode !== null || child.signalCode !== null) return; const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited; };
+          const getVersion = () => new Promise((resolve, reject) => http.get('http://127.0.0.1:9222/json/version', r => { let b=''; r.on('data', x => b += x); r.on('end', () => { try { resolve(JSON.parse(b)); } catch (e) { reject(e); } }); }).on('error', reject));
+          try {
+            const version = await timeout((async () => { for (;;) { try { return await getVersion(); } catch { await new Promise(r => setTimeout(r,50)); } } })(), 10000, 'CDP startup');
+            assert.match(version.webSocketDebuggerUrl, /^ws:\/\/127\.0\.0\.1:9222\//, 'loopback-only CDP endpoint');
+            const browser = await timeout(chromium.connectOverCDP(version.webSocketDebuggerUrl), 15000, 'CDP connect');
+            for (let i=0; i<2; i++) { const context = await timeout(browser.newContext(), 15000, 'context'); const page = await timeout(context.newPage(), 15000, 'page'); await timeout(page.setContent('<!doctype html><label for="first">First name</label><input id="first" aria-label="First name">'), 15000, 'setContent'); const box = page.getByRole('textbox', {name:'First name'}); await timeout(box.fill(`cold-${i}`), 15000, 'role fill'); assert.equal(await timeout(box.inputValue(), 15000, 'input value'), `cold-${i}`); await timeout(context.close(), 15000, 'context close'); }
+            await timeout(browser.close(), 15000, 'browser close'); console.log('PR #125 fresh contexts, labelled textbox role fill passed');
+          } catch (e) { throw new Error(String(e) + '\nCDP stderr:\n' + stderr); } finally { await stop(); }
+          NODE
+          BROWSER_CACHE="$(mktemp -d "$RUNNER_TEMP/blood-cache.XXXXXX")"
+          export BROWSER_CACHE
+          node "$RUNNER_TEMP/cdp-125.mjs"
+
+      - name: PR 125 focused native font tests
+        timeout-minutes: 10
+        if: ${{ always() && matrix.pr == 125 && env.PROGRAM != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test pkg/fonts/db_tests.blood pkg/netio/io_tests.blood pkg/engine/web/loader_tests.blood
